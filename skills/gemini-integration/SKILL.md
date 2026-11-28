@@ -11,6 +11,12 @@ research, writing, coding, data analysis, automation, or any other work supporte
 by the installed environment. Let the requested outcome and available tools
 determine the approach.
 
+Do not invoke `gemini-bridge.mjs` from inside an Antigravity CLI (`agy`)
+session—use `agy`'s native subagents and tools directly instead. Because `agy`
+1.5.16+ discovers user-global skills in `~/.agents/skills/`, an `agy` session
+may see this skill; the bridge also sets `GEMINI_BRIDGE_ACTIVE=1` in child
+processes and refuses nested invocations.
+
 ## Delegate efficiently
 
 Give the delegate enough context to own a useful piece of work and return a
@@ -55,15 +61,23 @@ Exclude secrets and unrelated private data from the requested scope.
 For tasks that may change files, capture the relevant starting state (Git status
 and diff when available) and identify work that must be preserved.
 
-The bridge uses one read/write workflow with `agy`'s native `accept-edits`
-setting. Let the task determine whether to inspect, edit, or run checks; specify
-constraints such as "do not modify files" in the task when needed. Commands
-still follow configured permissions. Keep other agents from editing the same
-files concurrently. Surface unexpected modifications without rolling them back.
+The bridge defaults to `agy`'s native `accept-edits` mode, where workspace file
+edits are accepted automatically and shell commands follow configured
+permissions. Pass `--mode auto` when the task needs `agy` to run sandboxed
+checks or commands autonomously (where supported—requires OS sandbox support and
+an eligible personal, pay-as-you-go, or ADC account, not enterprise admin-locked
+modes), or `--mode plan` for planning and analysis without edits. For a review
+without edits in `accept-edits` mode, say so in the task. Keep other agents from
+editing the same files concurrently. Surface unexpected modifications without
+rolling them back.
 
-The bridge does not bypass command permissions or modify settings. `--sandbox`
-opts into the native terminal sandbox; it does not confine every agent operation
-to the workspace. Task scope is guidance, not a filesystem restriction.
+The bridge does not bypass command permissions or modify saved settings. Pass
+`--settings <json|path>` for ephemeral, session-only `settings.json` overrides.
+`--sandbox` opts into the native terminal sandbox (which blocks common credential
+paths such as `~/.config`, `~/.git-credentials`, `~/.docker`, `~/.kube`, and
+macOS `~/Library/Application Support`, and works without admin rights on Windows
+11 24H2+), though it does not confine every non-terminal agent operation to the
+workspace. Task scope is guidance, not a filesystem restriction.
 
 ## Run the task
 
@@ -77,15 +91,22 @@ node "<skill-directory>/scripts/gemini-bridge.mjs" \
 
 Quote arguments for the host shell, or use an argument-array execution API when
 available. Never splice untrusted task text into executable shell syntax. The
-bridge sends the task to `agy` over stdin.
+bridge sends the task to `agy` over stdin and accepts both `--option value` and
+`--option=value` forms.
 
 | Option | Use |
 | --- | --- |
-| `--model <id>` | Optional override; omit to use the configured default. Discover IDs with `agy models`. |
+| `--model <id>` | Optional override; omit to use the configured default. Discover IDs with `agy models`. Base model names work without `--effort`. |
 | `--effort <value>` | Optional native effort override; let `agy` validate supported values. |
+| `--mode <value>` | Execution mode override (`accept-edits`, `auto`, `plan`); defaults to `accept-edits`. |
 | `--conversation <id>` | Resume the exact conversation ID returned by an earlier result. |
+| `--add-dir <path>` | Add an extra workspace directory (repeatable) for cross-repo or external context. |
+| `--agent <name>` | Optional agent profile override; discover with `agy agents`. |
+| `--json-schema <schema\|path>` | Enforce structured JSON output on the final result (`result.structured_output`). |
+| `--settings <json\|path>` | Ephemeral session-only `settings.json` overrides (never written to disk). |
 | `--format text\|json\|stream-json` | Default `text`; use `json` for reliable result inspection. |
-| `--timeout <seconds>` | Positive time limit, default 600; the bridge also enforces a watchdog. |
+| `--timeout <seconds>` | Positive time limit, default 600; sets native `--print-timeout` plus a short parent watchdog grace buffer. |
+| `--sandbox` | Enable `agy`'s native terminal sandbox. |
 | `--print-command` | Print a JSON launch description without running `agy`. |
 
 Do not hard-code model names or choose model-specific behavior. Omit model and
@@ -107,10 +128,13 @@ stringOrNull }`. Streaming output forwards native progress events and ends with
 stringOrNull }`. Preserve the native conversation ID for useful follow-ups.
 
 Check the bridge exit code and `ok`, not just the native status: `agy` may report
-success even after denying an action. Permission denials, empty responses,
-missing or malformed results, process failures, and timeouts are failures;
-partial native results remain available. Recovered tool errors do not alone
-invalidate a completed response. Text mode prints response text to stdout and
+success even after denying an action or ending early. Permission denials,
+non-empty `finished_reason` values (such as `print_timeout` or `interrupted`),
+missing `structured_output` when `--json-schema` is requested, empty responses,
+missing or malformed results, process failures, and timeouts (including native
+`--print-timeout` exit code `3`) are failures; partial native results remain
+available. Recovered tool errors do not alone invalidate a completed response.
+Text mode prints response text (or serialized `structured_output`) to stdout and
 failure explanations to stderr.
 
 Match verification to the deliverable: inspect changed files and relevant test

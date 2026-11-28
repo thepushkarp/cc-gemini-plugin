@@ -11,6 +11,21 @@ const FORMATS = new Set(["text", "json", "stream-json"]);
 const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 const MAX_PARTIAL_BYTES = 32 * 1024 * 1024;
 const DIAGNOSTIC_TAIL_LENGTH = 8192;
+const RECURSION_ENV_VAR = "GEMINI_BRIDGE_ACTIVE";
+const VALUE_OPTIONS = new Set([
+  "--model",
+  "--effort",
+  "--mode",
+  "--conversation",
+  "--cwd",
+  "--add-dir",
+  "--agent",
+  "--json-schema",
+  "--settings",
+  "--format",
+  "--timeout",
+]);
+const BOOLEAN_OPTIONS = new Set(["--help", "-h", "--sandbox", "--print-command"]);
 
 const USAGE = `Usage:
   node gemini-bridge.mjs [options] <task>
@@ -20,30 +35,54 @@ Reads and edits files as the task requires; commands use agy's configured permis
 Options:
   --model <name>               Model override; discover models with agy models.
   --effort <value>             Reasoning effort override, validated by agy.
+  --mode <value>               Execution mode override (e.g. accept-edits, auto, plan).
+                               Default: accept-edits.
   --conversation <id>          Resume this specific conversation.
-  --cwd <path>                Workspace directory. Default: caller's directory.
+  --cwd <path>                 Workspace directory. Default: caller's directory.
+  --add-dir <path>             Add an extra workspace directory (repeatable).
+  --agent <name>               Agent profile override; discover with agy agents.
+  --json-schema <schema|path>  Enforce structured JSON output on the final result.
+  --settings <json|path>       Session-only settings.json overrides (never saved).
   --format <text|json|stream-json>
-                              Bridge output format. Default: text.
+                               Bridge output format. Default: text.
   --timeout <seconds>          Positive time limit. Default: 600.
-  --sandbox                   Enable agy's native terminal sandbox.
-  --print-command             Print a JSON launch description without running.
-  --                          Treat remaining arguments as task text.
-  -h, --help                  Show this help.
+  --sandbox                    Enable agy's native terminal sandbox.
+  --print-command              Print a JSON launch description without running.
+  --                           Treat remaining arguments as task text.
+  -h, --help                   Show this help.
 `;
 
-function optionValue(argv, index) {
+function optionValue(argv, index, inlineValue, flag) {
+  if (inlineValue !== undefined) {
+    if (inlineValue === "") {
+      throw new Error(`Missing value for ${flag}. Use --help for usage.`);
+    }
+    return { value: inlineValue, consumedNext: false };
+  }
   const value = argv[index + 1];
   if (value === undefined || value === "" || value.startsWith("--")) {
-    throw new Error(`Missing value for ${argv[index]}. Use --help for usage.`);
+    throw new Error(`Missing value for ${flag}. Use --help for usage.`);
   }
-  return value;
+  return { value, consumedNext: true };
 }
 
 function parseCliArgs(argv) {
   const options = {
-    task: "", model: undefined, effort: undefined, conversation: undefined,
-    cwd: process.cwd(), format: "text",
-    timeout: 600, sandbox: false, printCommand: false, help: false,
+    task: "",
+    model: undefined,
+    effort: undefined,
+    mode: "accept-edits",
+    conversation: undefined,
+    cwd: process.cwd(),
+    addDirs: [],
+    agent: undefined,
+    jsonSchema: undefined,
+    settings: undefined,
+    format: "text",
+    timeout: 600,
+    sandbox: false,
+    printCommand: false,
+    help: false,
   };
   const taskTokens = [];
   for (let index = 0; index < argv.length; index += 1) {
@@ -52,27 +91,35 @@ function parseCliArgs(argv) {
       taskTokens.push(...argv.slice(index + 1));
       break;
     }
-    if (token === "--help" || token === "-h") {
-      options.help = true;
-    } else if (token === "--sandbox") {
-      options.sandbox = true;
-    } else if (token === "--print-command") {
-      options.printCommand = true;
-    } else if (["--model", "--effort", "--conversation", "--cwd", "--format", "--timeout"].includes(token)) {
-      const value = optionValue(argv, index);
-      index += 1;
-      const key = token.slice(2);
-      if (key === "timeout") {
+    const eqIndex = token.startsWith("--") ? token.indexOf("=") : -1;
+    const flag = eqIndex === -1 ? token : token.slice(0, eqIndex);
+    const inlineValue = eqIndex === -1 ? undefined : token.slice(eqIndex + 1);
+
+    if (BOOLEAN_OPTIONS.has(flag)) {
+      if (inlineValue !== undefined) {
+        throw new Error(`Option ${flag} does not take a value. Use --help for usage.`);
+      }
+      if (flag === "--help" || flag === "-h") options.help = true;
+      else if (flag === "--sandbox") options.sandbox = true;
+      else if (flag === "--print-command") options.printCommand = true;
+    } else if (VALUE_OPTIONS.has(flag)) {
+      const { value, consumedNext } = optionValue(argv, index, inlineValue, flag);
+      if (consumedNext) index += 1;
+      if (flag === "--timeout") {
         const seconds = Number(value);
         if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value) || !Number.isFinite(seconds) || seconds <= 0 || seconds * 1000 > Number.MAX_SAFE_INTEGER) {
           throw new Error(`--timeout must be positive seconds. Received: ${value}`);
         }
         options.timeout = seconds;
+      } else if (flag === "--add-dir") {
+        options.addDirs.push(value);
+      } else if (flag === "--json-schema") {
+        options.jsonSchema = value;
       } else {
-        options[key] = value;
+        options[flag.slice(2)] = value;
       }
     } else if (token.startsWith("-")) {
-      throw new Error(`Unknown option ${token}. Use --help for supported options, or -- before task text beginning with a dash.`);
+      throw new Error(`Unknown option ${flag}. Use --help for supported options, or -- before task text beginning with a dash.`);
     } else {
       taskTokens.push(token);
     }
@@ -81,13 +128,30 @@ function parseCliArgs(argv) {
   if (!FORMATS.has(options.format)) throw new Error(`Unsupported --format ${options.format}. Expected text, json, or stream-json.`);
   if (!options.help && !options.task.trim()) throw new Error("A task is required. Use --help for usage.");
   options.cwd = path.resolve(options.cwd);
+  options.addDirs = options.addDirs.map((dir) => path.resolve(options.cwd, dir));
   return options;
 }
 
 function buildLaunchDescription(options) {
-  const args = ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--mode", "accept-edits", "--print-timeout", `${options.timeout.toLocaleString("en-US", { useGrouping: false, maximumFractionDigits: 20 })}s`];
-  for (const key of ["model", "effort", "conversation"]) {
-    if (options[key] !== undefined) args.push(`--${key}`, options[key]);
+  const args = [
+    "--input-format", "stream-json",
+    "--output-format", "stream-json",
+    "--disable-slash-commands",
+    "--mode", options.mode,
+    "--print-timeout", `${options.timeout.toLocaleString("en-US", { useGrouping: false, maximumFractionDigits: 20 })}s`,
+  ];
+  for (const [flag, value] of [
+    ["--model", options.model],
+    ["--effort", options.effort],
+    ["--conversation", options.conversation],
+    ["--agent", options.agent],
+    ["--json-schema", options.jsonSchema],
+    ["--settings", options.settings],
+  ]) {
+    if (value !== undefined) args.push(flag, value);
+  }
+  for (const dir of options.addDirs) {
+    args.push("--add-dir", dir);
   }
   if (options.sandbox) args.push("--sandbox");
   return {
@@ -102,8 +166,16 @@ function object(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function resultFailure(result) {
-  if (!object(result) || typeof result.status !== "string" || typeof result.response !== "string") {
+function hasStructuredOutput(result) {
+  return result?.structured_output !== undefined && result?.structured_output !== null;
+}
+
+function resultFailure(result, { structured = false } = {}) {
+  if (
+    !object(result) ||
+    typeof result.status !== "string" ||
+    (typeof result.response !== "string" && !(result.response === undefined && hasStructuredOutput(result)))
+  ) {
     return "agy returned a malformed result: expected status and response strings.";
   }
   if (result.denied_actions !== undefined && !Array.isArray(result.denied_actions)) {
@@ -112,10 +184,24 @@ function resultFailure(result) {
   if (result.denied_actions?.length) {
     return `agy denied ${result.denied_actions.length} requested action(s). The task is incomplete; review result.denied_actions and configured permissions.`;
   }
+  if (result.finished_reason !== undefined && result.finished_reason !== null && typeof result.finished_reason !== "string") {
+    return "agy returned malformed finished_reason; expected a string.";
+  }
+  if (result.finished_reason) {
+    if (result.finished_reason === "print_timeout") {
+      return "agy reached --print-timeout before completing the turn (finished_reason: print_timeout). Partial edits may exist; inspect the workspace before retrying.";
+    }
+    return `agy ended early (finished_reason: ${result.finished_reason})${result.error ? `: ${String(result.error)}` : "."}`;
+  }
   if (result.status !== "SUCCESS") {
     return `agy finished with status ${result.status}${result.error ? `: ${String(result.error)}` : "."}`;
   }
-  if (!result.response.trim()) return "agy returned an empty response. No usable task result was produced.";
+  if (structured && !hasStructuredOutput(result)) {
+    return "agy did not return structured_output for the requested --json-schema.";
+  }
+  if (!result.response.trim() && !hasStructuredOutput(result)) {
+    return "agy returned an empty response. No usable task result was produced.";
+  }
   return null;
 }
 
@@ -131,13 +217,17 @@ async function write(sink, text) {
   }
 }
 
-async function runChild(launch, options, { spawnImpl, stdout, stderr, signal }) {
+async function runChild(launch, options, { spawnImpl, stdout, stderr, env, signal, watchdogGraceSeconds }) {
   if (signal?.aborted) return { result: null, error: "agy cancelled before launch.", partial: "" };
   let child;
   try {
     child = spawnImpl(launch.command, launch.args, {
-      cwd: launch.cwd, env: process.env, shell: false, windowsHide: true,
-      detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"],
+      cwd: launch.cwd,
+      env: { ...env, [RECURSION_ENV_VAR]: "1" },
+      shell: false,
+      windowsHide: true,
+      detached: process.platform !== "win32",
+      stdio: ["pipe", "pipe", "pipe"],
     });
   } catch (error) {
     return { result: null, error: launchFailure(error, launch.command), partial: "" };
@@ -189,7 +279,7 @@ async function runChild(launch, options, { spawnImpl, stdout, stderr, signal }) 
     if (closed || stopping) return;
     stopping = true;
     killTree(false);
-    forceTimer = setTimeout(() => killTree(true), 1000);
+    if (process.platform !== "win32") forceTimer = setTimeout(() => killTree(true), 1000);
   }
   const cancelled = () => stop("agy cancelled. Partial edits may exist; inspect the workspace before retrying.");
   if (signal) signal.addEventListener("abort", cancelled, { once: true });
@@ -197,8 +287,12 @@ async function runChild(launch, options, { spawnImpl, stdout, stderr, signal }) 
     process.once("SIGINT", cancelled);
     process.once("SIGTERM", cancelled);
   }
+  // Allow a brief grace buffer past agy's native --print-timeout so it can
+  // flush its terminal result (conversation_id, usage, finished_reason) and
+  // exit cleanly before the parent watchdog terminates the process tree.
   // Node timers have a 32-bit delay limit; long requested deadlines are rearmed.
-  const deadline = Date.now() + options.timeout * 1000;
+  const graceSeconds = watchdogGraceSeconds ?? Math.min(5, Math.max(0.05, options.timeout * 0.1));
+  const deadline = Date.now() + (options.timeout + graceSeconds) * 1000;
   function armTimeout() {
     const remaining = deadline - Date.now();
     if (remaining <= 0) stop(`agy timed out after ${options.timeout} seconds. Partial edits may exist; inspect the workspace before retrying.`);
@@ -282,8 +376,18 @@ async function runChild(launch, options, { spawnImpl, stdout, stderr, signal }) 
     if (stopping && process.platform !== "win32") killTree(true);
     clearTimeout(forceTimer);
     await Promise.all(cleanupAttempts);
-    if (outcome.code !== 0) fail(`agy exited ${outcome.exitSignal ? `on signal ${outcome.exitSignal}` : `with code ${outcome.code ?? "unknown"}`}.`);
-    if (!failure) failure = seenResult ? resultFailure(result) : "agy exited without a terminal result. No completed response was produced.";
+    if (outcome.code !== 0) {
+      if (outcome.code === 3 && !outcome.exitSignal) {
+        fail(`agy timed out after ${options.timeout} seconds (--print-timeout, exit code 3). Partial edits may exist; inspect the workspace before retrying.`);
+      } else {
+        fail(`agy exited ${outcome.exitSignal ? `on signal ${outcome.exitSignal}` : `with code ${outcome.code ?? "unknown"}`}.`);
+      }
+    }
+    if (!failure) {
+      failure = seenResult
+        ? resultFailure(result, { structured: options.jsonSchema !== undefined })
+        : "agy exited without a terminal result. No completed response was produced.";
+    }
     if (failure && diagnosticTail.trim()) failure += `\nagy diagnostics (last ${DIAGNOSTIC_TAIL_LENGTH} characters):\n${diagnosticTail.trim()}`;
     return { result, error: failure, partial };
   } finally {
@@ -306,37 +410,63 @@ function launchFailure(error, command) {
 function requestedFormat(argv) {
   let format = "text";
   for (let index = 0; index < argv.length && argv[index] !== "--"; index += 1) {
-    if (argv[index] === "--format" && FORMATS.has(argv[index + 1])) format = argv[++index];
+    const token = argv[index];
+    if (token === "--format" && FORMATS.has(argv[index + 1])) {
+      format = argv[++index];
+    } else if (token.startsWith("--format=")) {
+      const value = token.slice("--format=".length);
+      if (FORMATS.has(value)) format = value;
+    }
   }
   return format;
 }
 
-export async function main(argv = process.argv.slice(2), { spawnImpl = spawn, stdout = process.stdout, stderr = process.stderr, signal } = {}) {
+async function assertDirectory(dirPath, label) {
+  let info;
+  try { info = await stat(dirPath); }
+  catch (error) { throw new Error(`Cannot access ${label} ${dirPath}: ${error.message}`); }
+  if (!info.isDirectory()) throw new Error(`${label[0].toUpperCase()}${label.slice(1)} is not a directory: ${dirPath}`);
+}
+
+export async function main(
+  argv = process.argv.slice(2),
+  { spawnImpl = spawn, stdout = process.stdout, stderr = process.stderr, env = process.env, signal, watchdogGraceSeconds } = {},
+) {
   let format = requestedFormat(argv);
   let outcome;
   try {
     const options = parseCliArgs(argv);
     format = options.format;
     if (options.help) { await write(stdout, USAGE); return 0; }
-    let workspace;
-    try { workspace = await stat(options.cwd); }
-    catch (error) { throw new Error(`Cannot access workspace ${options.cwd}: ${error.message}`); }
-    if (!workspace.isDirectory()) throw new Error(`Workspace is not a directory: ${options.cwd}`);
+    await assertDirectory(options.cwd, "workspace");
+    for (const dir of options.addDirs) {
+      await assertDirectory(dir, "additional directory");
+    }
     const launch = buildLaunchDescription(options);
     if (options.printCommand) { await write(stdout, JSON.stringify(launch, null, 2) + "\n"); return 0; }
-    outcome = await runChild(launch, options, { spawnImpl, stdout, stderr, signal });
+    if (env[RECURSION_ENV_VAR]) {
+      throw new Error(
+        `Refusing recursive invocation: gemini-bridge is already running inside a delegated agy session (${RECURSION_ENV_VAR} is set). Complete the work directly or use agy's native subagents instead.`,
+      );
+    }
+    outcome = await runChild(launch, options, { spawnImpl, stdout, stderr, env, signal, watchdogGraceSeconds });
   } catch (error) {
     outcome = { result: null, error: error.message, partial: "" };
   }
   const { result, partial } = outcome;
   let error = outcome.error;
   const nativeResponse = typeof result?.response === "string" ? result.response : "";
-  if (!nativeResponse.trim() && partial && format === "json") error += `\nPartial response (task did not complete):\n${partial}`;
+  const structuredText = !nativeResponse.trim() && hasStructuredOutput(result)
+    ? JSON.stringify(result.structured_output, null, 2)
+    : "";
+  if (!nativeResponse.trim() && !structuredText && partial && format === "json") {
+    error += `\nPartial response (task did not complete):\n${partial}`;
+  }
   const envelope = { ok: error === null, result, error };
   if (format === "json") await write(stdout, JSON.stringify(envelope) + "\n");
   else if (format === "stream-json") await write(stdout, JSON.stringify({ event: "result", ...envelope }) + "\n");
   else {
-    const response = nativeResponse.trim() ? nativeResponse : partial;
+    const response = nativeResponse.trim() ? nativeResponse : (structuredText || partial);
     if (response) await write(stdout, response + (response.endsWith("\n") ? "" : "\n"));
     if (error) await write(stderr, error + "\n");
   }

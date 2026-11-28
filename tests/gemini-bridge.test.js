@@ -29,7 +29,9 @@ async function run(args, scenario = "success", extras = {}) {
       extras.onSpawn?.(child);
       return child;
     },
+    ...(extras.env ? { env: extras.env } : {}),
     ...(extras.signal ? { signal: extras.signal } : {}),
+    ...(extras.watchdogGraceSeconds !== undefined ? { watchdogGraceSeconds: extras.watchdogGraceSeconds } : {}),
   });
   return { exitCode, stdout, stderr, launch, child };
 }
@@ -62,19 +64,53 @@ test("transport sends a large literal task in one stdin message and uses the req
   assert.equal(result.launch.options.shell, false);
 });
 
-test("execution forwards model, effort, conversation, sandbox, and timeout without rewriting opaque values", async () => {
+test("execution forwards model, effort, mode, conversation, add-dir, agent, json-schema, settings, sandbox, and timeout", async () => {
+  const cwd = await fs.mkdtemp(path.join(scratch, "main-workspace-"));
+  const extraAbs = await fs.mkdtemp(path.join(scratch, "extra-abs-"));
+  const extraRelName = "nested-extra";
+  const extraRel = path.join(cwd, extraRelName);
+  await fs.mkdir(extraRel);
+  const schema = '{"type":"object","properties":{"expr":{"const":"a=b"}}}';
+  const settings = '{"agentMode":"auto","note":"k=v"}';
+
   const result = await run([
-    "--format", "json", "--model", "future/model:experimental",
-    "--effort", "future-effort", "--conversation", "opaque:session/value",
-    "--sandbox", "--timeout", "17", "Implement", "the", "task",
+    "--cwd", cwd,
+    "--format=json",
+    "--model=future/model:experimental",
+    "--effort", "future-effort",
+    "--mode=auto",
+    "--conversation", "opaque:session/value",
+    "--add-dir", extraRelName,
+    `--add-dir=${extraAbs}`,
+    "--agent=reviewer",
+    `--json-schema=${schema}`,
+    `--settings=${settings}`,
+    "--sandbox",
+    "--timeout=17",
+    "Implement", "the", "task",
   ], "echo");
   assert.equal(result.exitCode, 0, result.stderr);
-  const { args } = JSON.parse(JSON.parse(result.stdout).result.response);
+  const observed = JSON.parse(JSON.parse(result.stdout).result.response);
+  const { args } = observed;
+  assert.equal(observed.bridgeActive, "1");
   for (const [flag, value] of [
     ["--model", "future/model:experimental"],
-    ["--effort", "future-effort"], ["--conversation", "opaque:session/value"],
+    ["--effort", "future-effort"],
+    ["--mode", "auto"],
+    ["--conversation", "opaque:session/value"],
+    ["--agent", "reviewer"],
+    ["--json-schema", schema],
+    ["--settings", settings],
     ["--print-timeout", "17s"],
   ]) assert.equal(args[args.indexOf(flag) + 1], value, flag);
+  const addDirs = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === "--add-dir") addDirs.push(args[i + 1]);
+  }
+  assert.deepEqual(
+    await Promise.all(addDirs.map((dir) => fs.realpath(dir))),
+    await Promise.all([fs.realpath(extraRel), fs.realpath(extraAbs)]),
+  );
   assert.ok(args.includes("--sandbox"));
   assert.ok(!args.includes("--dangerously-skip-permissions"));
 });
@@ -92,16 +128,67 @@ test("print-command resolves launch details without starting agy", async () => {
 test("invalid options fail before launching with actionable diagnostics", async (t) => {
   for (const args of [
     ["--unknown"],
-    ["--format", "xml"], ["--timeout", "0"],
-    ["--timeout", "NaN"], ["--model"],
+    ["--unknown=value"],
+    ["--format", "xml"],
+    ["--format=xml"],
+    ["--timeout", "0"],
+    ["--timeout", "NaN"],
+    ["--model"],
+    ["--model="],
+    ["--sandbox=true"],
+    ["--add-dir", path.join(scratch, "does-not-exist"), "inspect"],
   ]) {
     await t.test(args.join(" "), async () => {
       const result = await run(args);
       assert.notEqual(result.exitCode, 0);
       assert.equal(result.launch, undefined);
-      assert.ok(`${result.stdout}${result.stderr}`.includes(args[0]));
+      const token = args[0].split("=")[0];
+      assert.ok(`${result.stdout}${result.stderr}`.includes(token) || `${result.stdout}${result.stderr}`.includes("additional directory"));
     });
   }
+  await t.test("json format emits a valid error envelope on invalid arguments", async () => {
+    const result = await run(["--format=json", "--unknown", "inspect"]);
+    assert.notEqual(result.exitCode, 0);
+    assert.equal(result.launch, undefined);
+    const envelope = JSON.parse(result.stdout);
+    assert.equal(envelope.ok, false);
+    assert.equal(envelope.result, null);
+    assert.match(envelope.error, /--unknown/);
+  });
+});
+
+test("recursion guard blocks nested bridge invocations while allowing --help and --print-command", async () => {
+  const nestedEnv = { ...process.env, GEMINI_BRIDGE_ACTIVE: "1" };
+  const blocked = await run(["--format", "json", "inspect"], "success", { env: nestedEnv });
+  assert.notEqual(blocked.exitCode, 0);
+  assert.equal(blocked.launch, undefined);
+  const envelope = JSON.parse(blocked.stdout);
+  assert.equal(envelope.ok, false);
+  assert.match(envelope.error, /recursive|GEMINI_BRIDGE_ACTIVE/i);
+
+  const help = await run(["--help"], "success", { env: nestedEnv });
+  assert.equal(help.exitCode, 0);
+  const dryRun = await run(["--print-command", "inspect"], "success", { env: nestedEnv });
+  assert.equal(dryRun.exitCode, 0);
+  assert.equal(dryRun.launch, undefined);
+});
+
+test("structured output succeeds with --json-schema and fails loudly when missing", async () => {
+  const okJson = await run(["--format", "json", "--json-schema", '{"type":"object"}', "inspect"], "structured");
+  assert.equal(okJson.exitCode, 0, okJson.stderr);
+  const envelope = JSON.parse(okJson.stdout);
+  assert.equal(envelope.ok, true);
+  assert.deepEqual(envelope.result.structured_output, { ok: true, findings: ["none"] });
+
+  const okTextOnly = await run(["--json-schema", '{"type":"object"}', "inspect"], "structured-only");
+  assert.equal(okTextOnly.exitCode, 0, okTextOnly.stderr);
+  assert.deepEqual(JSON.parse(okTextOnly.stdout), { ok: true, count: 2 });
+
+  const missingStructured = await run(["--format", "json", "--json-schema", '{"type":"object"}', "inspect"], "success");
+  assert.notEqual(missingStructured.exitCode, 0);
+  const missingEnv = JSON.parse(missingStructured.stdout);
+  assert.equal(missingEnv.ok, false);
+  assert.match(missingEnv.error, /structured_output|--json-schema/i);
 });
 
 test("text and JSON retain native results, including after a recovered tool error", async () => {
@@ -164,6 +251,9 @@ test("denied actions, unusable results and CLI failures cannot look successful",
   for (const [scenario, expected] of [
     ["denied", /denied|permission/i], ["empty", /empty|response/i],
     ["whitespace", /empty|response/i], ["failed-result", /status|fail|error/i],
+    ["finished-timeout", /print_timeout|timeout/i],
+    ["finished-interrupted", /interrupted|ended early/i],
+    ["malformed-finished-reason", /finished_reason|malformed/i],
     ["malformed", /JSON|parse|invalid|malformed/i], ["malformed-result", /malformed|response/i],
     ["missing", /result|missing/i],
     ["duplicate", /duplicate|multiple|result/i], ["nonzero", /23|exit|process/i],
@@ -174,7 +264,9 @@ test("denied actions, unusable results and CLI failures cannot look successful",
       const envelope = JSON.parse(result.stdout);
       assert.equal(envelope.ok, false);
       assert.match(envelope.error, expected);
-      if (["denied", "nonzero", "duplicate"].includes(scenario)) assert.equal(envelope.result.response, "The analysis.\n");
+      if (["denied", "nonzero", "duplicate", "finished-timeout", "finished-interrupted"].includes(scenario)) {
+        assert.equal(envelope.result.response, "The analysis.\n");
+      }
       if (scenario === "nonzero") assert.match(result.stderr, /IneligibleTierError/);
       if (["empty", "missing"].includes(scenario)) {
         assert.match(envelope.error, /Partial response[\s\S]*The analysis\./);
@@ -194,6 +286,20 @@ test("partial response stays on stdout while text failures go to stderr", async 
 });
 
 test("timeout and cancellation terminate a running CLI and emit a failed result", async (t) => {
+  await t.test("native print-timeout exit 3 preserves partial result within watchdog grace", async () => {
+    const result = await run(
+      ["--format", "json", "--timeout", "0.15", "inspect"],
+      "native-timeout-exit3",
+      { watchdogGraceSeconds: 0.5 },
+    );
+    assert.notEqual(result.exitCode, 0);
+    const envelope = JSON.parse(result.stdout);
+    assert.equal(envelope.ok, false);
+    assert.match(envelope.error, /timed out|print-timeout|exit code 3/i);
+    assert.equal(envelope.result.conversation_id, "conversation-opaque");
+    assert.equal(envelope.result.finished_reason, "print_timeout");
+    assert.equal(envelope.result.response, "The analysis.\n");
+  });
   await t.test("parent watchdog", async () => {
     const result = await run(["--format", "json", "--timeout", "0.15", "inspect"], "hang");
     assert.notEqual(result.exitCode, 0);

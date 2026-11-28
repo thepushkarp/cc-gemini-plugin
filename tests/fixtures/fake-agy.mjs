@@ -21,7 +21,16 @@ emit({ event: "step_update", step_update: { state: "ACTIVE", step_type: "agent_r
 emit({ event: "future_progress", detail: "preserve me" });
 
 if (scenario === "echo") {
-  result.response = JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), input, eof: true });
+  result.response = JSON.stringify({
+    args: process.argv.slice(2),
+    cwd: process.cwd(),
+    input,
+    eof: true,
+    bridgeActive: process.env.GEMINI_BRIDGE_ACTIVE ?? null,
+  });
+  if (process.argv.includes("--json-schema")) {
+    result.structured_output = { echoed: true };
+  }
 } else if (scenario === "denied") {
   result.denied_actions = [{ tool: "run_command", command: "bun run test", reason: "Permission denied" }];
 } else if (scenario === "empty") {
@@ -32,6 +41,23 @@ if (scenario === "echo") {
   result.status = "ERROR";
 } else if (scenario === "malformed-result") {
   result.response = null;
+} else if (scenario === "finished-timeout") {
+  result.finished_reason = "print_timeout";
+} else if (scenario === "finished-interrupted") {
+  result.finished_reason = "interrupted";
+} else if (scenario === "malformed-finished-reason") {
+  result.finished_reason = 42;
+} else if (scenario === "native-timeout-exit3") {
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  result.finished_reason = "print_timeout";
+  process.stderr.write("[agy] print timeout after 0.15s\n");
+  process.exitCode = 3;
+} else if (scenario === "structured") {
+  result.structured_output = { ok: true, findings: ["none"] };
+  result.response = JSON.stringify(result.structured_output);
+} else if (scenario === "structured-only") {
+  result.structured_output = { ok: true, count: 2 };
+  result.response = "";
 } else if (scenario === "recovered-tool-error") {
   emit({ event: "step_update", step_update: { state: "ERROR", step_type: "tool", error: "Transient read failure; retried" } });
 } else if (scenario === "nonzero") {
