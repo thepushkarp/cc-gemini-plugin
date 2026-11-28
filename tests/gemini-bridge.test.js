@@ -184,6 +184,17 @@ test("structured output succeeds with --json-schema and fails loudly when missin
   assert.equal(okTextOnly.exitCode, 0, okTextOnly.stderr);
   assert.deepEqual(JSON.parse(okTextOnly.stdout), { ok: true, count: 2 });
 
+  const okOmittedJson = await run(["--format", "json", "--json-schema", '{"type":"object"}', "inspect"], "structured-no-response");
+  assert.equal(okOmittedJson.exitCode, 0, okOmittedJson.stderr);
+  const omittedEnv = JSON.parse(okOmittedJson.stdout);
+  assert.equal(omittedEnv.ok, true);
+  assert.equal(omittedEnv.result.conversation_id, "conversation-opaque");
+  assert.deepEqual(omittedEnv.result.structured_output, { ok: true, count: 3 });
+
+  const okOmittedText = await run(["--json-schema", '{"type":"object"}', "inspect"], "structured-no-response");
+  assert.equal(okOmittedText.exitCode, 0, okOmittedText.stderr);
+  assert.deepEqual(JSON.parse(okOmittedText.stdout), { ok: true, count: 3 });
+
   const missingStructured = await run(["--format", "json", "--json-schema", '{"type":"object"}', "inspect"], "success");
   assert.notEqual(missingStructured.exitCode, 0);
   const missingEnv = JSON.parse(missingStructured.stdout);

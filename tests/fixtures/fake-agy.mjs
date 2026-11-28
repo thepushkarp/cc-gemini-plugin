@@ -58,6 +58,9 @@ if (scenario === "echo") {
 } else if (scenario === "structured-only") {
   result.structured_output = { ok: true, count: 2 };
   result.response = "";
+} else if (scenario === "structured-no-response") {
+  result.structured_output = { ok: true, count: 3 };
+  delete result.response;
 } else if (scenario === "recovered-tool-error") {
   emit({ event: "step_update", step_update: { state: "ERROR", step_type: "tool", error: "Transient read failure; retried" } });
 } else if (scenario === "nonzero") {

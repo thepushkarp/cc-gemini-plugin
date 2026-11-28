@@ -199,7 +199,7 @@ function resultFailure(result, { structured = false } = {}) {
   if (structured && !hasStructuredOutput(result)) {
     return "agy did not return structured_output for the requested --json-schema.";
   }
-  if (!result.response.trim() && !hasStructuredOutput(result)) {
+  if (!hasStructuredOutput(result) && (typeof result.response !== "string" || !result.response.trim())) {
     return "agy returned an empty response. No usable task result was produced.";
   }
   return null;
